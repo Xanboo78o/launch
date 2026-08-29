@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LAUNCH</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0f1a;overflow:hidden;font-family:ui-monospace,Menlo,Consolas,monospace;color:#dfe6f3}
+  canvas{display:block;width:100vw;height:100vh}
+  #pal{position:fixed;left:14px;top:14px;display:flex;flex-direction:column;gap:6px;z-index:2}
+  #pal button{font:inherit;font-size:14px;text-align:left;background:#1a2133;color:#dfe6f3;border:2px solid #2c3750;border-radius:6px;padding:8px 10px;cursor:pointer;min-width:170px}
+  #pal button:hover{border-color:#7fb2ff}
+  #pal button small{display:block;color:#8a97b3;font-size:11px;margin-top:2px}
+  #pal .go{background:#d9632a;border-color:#f08a4e;color:#fff;font-weight:700;margin-top:8px;text-align:center;font-size:16px}
+  #pal .go:hover{border-color:#ffd2b5}
+  #pal .muted{background:transparent;border-color:#2c3750;color:#8a97b3;text-align:center}
+  #hint{position:fixed;left:0;right:0;bottom:14px;text-align:center;color:#8a97b3;font-size:13px;pointer-events:none;z-index:2;white-space:pre}
+  .hidden{display:none !important}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="pal"></div>
+<div id="hint"></div>
+<script>
+'use strict';
+// ============================================================ WORLD CONSTANTS
+const R = 30000;            // planet radius (u)
+const G0 = 9.8;             // surface gravity
+const MU = G0 * R * R;      // gravitational parameter
+const ATMO = 3500;          // atmosphere top (u)
+const SCALE_H = 700;        // density scale height
+const DRAG_K = 0.001;       // drag = K * rho * v^2 * area
+const Q_LIMIT = 4.0e5;      // rho*v^2 beyond which things melt
+const SAFE_LAND = 15;       // u/s
+
+// ============================================================ PARTS CATALOG  (Adam: all art is placeholder — overwrite draw())
+// w,h in u. mass in t. fuel in t. thrust in kN-ish. ve = exhaust velocity (u/s)
+const PARTS = {
+  pod:      {name:'POD',        desc:'the bit with a guy in it',     w:1.2, h:1.4, mass:1.0, kind:'stack', col:'#e8ecf2'},
+  chute:    {name:'PARACHUTE',  desc:'goes on the pod · last stage', w:0.9, h:0.5, mass:0.15, kind:'top',  col:'#ff8a5b', area:200},
+  tankS:    {name:'TANK S',     desc:'0.4 t + 3.6 t fuel',           w:1.2, h:1.6, mass:0.4, fuel:3.6, kind:'stack', col:'#8fb4ff'},
+  tankL:    {name:'TANK L',     desc:'0.8 t + 7.2 t fuel',           w:1.2, h:3.2, mass:0.8, fuel:7.2, kind:'stack', col:'#6f97ea'},
+  engine:   {name:'ENGINE',     desc:'180 kN · throttles · needs a tank above', w:1.0, h:0.9, mass:0.8, thrust:180, ve:500, kind:'stack', col:'#7a8499'},
+  decoupler:{name:'DECOUPLER',  desc:'SPACE drops everything below it', w:1.2, h:0.3, mass:0.2, kind:'stack', col:'#f2c94c'},
+  booster:  {name:'BOOSTERS ×2',desc:'120 kN each · 10 s · fall off when empty', w:0.7, h:2.6, mass:0.6, fuel:3.0, thrust:120, ve:400, kind:'radial', col:'#d9d9d9'},
+  fins:     {name:'FINS',       desc:'keeps you pointing where you fly', w:0.6, h:1.0, mass:0.1, kind:'fins', col:'#c94c4c'},
+};
+const dark = (hex, k=0.85) => { // outline = ~15% darker shade of the fill, never black
+  const n = parseInt(hex.slice(1),16), r=(n>>16)&255, g=(n>>8)&255, b=n&255;
+  return `rgb(${r*k|0},${g*k|0},${b*k|0})`;
+};
+
+// ============================================================ DESIGN (the rocket as built)
+// stack: array top→bottom of {type, boosters:bool, fins:bool}
+let design = { stack:[{type:'pod'}], chute:false };
+function stackHeight(st){ return st.reduce((a,p)=>a+PARTS[p.type].h,0); }
+function lowestTank(st){ for(let i=st.length-1;i>=0;i--) if(PARTS[st[i].type].fuel) return i; return -1; }
+
+// ============================================================ BUILDER UI
+const pal = document.getElementById('pal'), hint = document.getElementById('hint');
+let mode = 'build';
+function buildPalette(){
+  pal.innerHTML = '';
+  const order = ['tankS','tankL','engine','decoupler','booster','fins','chute'];
+  for (const k of order){
+    const p = PARTS[k], b = document.createElement('button');
+    b.innerHTML = `${p.name}<small>${p.desc}</small>`;
+    b.onclick = () => addPart(k);
+    pal.appendChild(b);
+  }
+  const go = document.createElement('button'); go.className='go'; go.textContent='LAUNCH ▶'; go.onclick=launch; pal.appendChild(go);
+  const clr = document.createElement('button'); clr.className='muted'; clr.textContent='clear'; clr.onclick=()=>{design={stack:[{type:'pod'}],chute:false};}; pal.appendChild(clr);
+}
+function addPart(k){
+  const st = design.stack;
+  if (k==='chute'){ design.chute = !design.chute; return; }
+  if (k==='booster'){ const i=lowestTank(st); if(i>=0) st[i].boosters=!st[i].boosters; return; }
+  if (k==='fins'){ const i=lowestTank(st); if(i>=0) st[i].fins=!st[i].fins; return; }
+  if (st.length>=14) return;
+  st.push({type:k});
+}
+// click a part on the pad to remove it (and everything below it? no — just it)
+function removeAt(i){ if(i<=0) return; design.stack.splice(i,1); }
+buildPalette();
+
+// ============================================================ FLIGHT STATE
+let ship=null, debris=[], parts=[], trail=[], t=0, warp=1, flash=null, fx=[];
+const WARPS=[1,5,20,100];
+const keys={};
+addEventListener('keydown',e=>{ keys[e.key.toLowerCase()]=true; if(e.key===' '){e.preventDefault(); if(mode==='fly') stage();}
+  if(e.key==='.'){ warp=WARPS[Math.min(WARPS.length-1,WARPS.indexOf(warp)+1)]; }
+  if(e.key===','){ warp=WARPS[Math.max(0,WARPS.indexOf(warp)-1)]; }
+  if(e.key.toLowerCase()==='r' && mode==='fly') launch();
+  if(e.key.toLowerCase()==='b' && mode==='fly') { mode='build'; pal.classList.remove('hidden'); }
+  if(e.key.toLowerCase()==='z' && ship) ship.throttle=1;
+  if(e.key.toLowerCase()==='x' && ship) ship.throttle=0;
+});
+addEventListener('keyup',e=>{ keys[e.key.toLowerCase()]=false; });
+
+// A body = a connected set of parts flying together (the ship, or a dropped stage)
+function makeBody(stack, radialList, opts){
+  // stack: array top→bottom of part instances {type, fuel, lit}, radial: [{type, side, fuel, lit, atIndex}]
+  const b = { stack, radial:radialList, x:0, y:0, vx:0, vy:0, ang:0, w:0, throttle:1, alive:true, landed:false, chute:opts.chute||false, chuteOpen:false, isShip:!!opts.isShip, heat:0 };
+  b.h = stackHeight(stack);
+  return b;
+}
+function bodyMass(b){
+  let m=0; for(const p of b.stack) m+=PARTS[p.type].mass+(p.fuel||0);
+  for(const r of b.radial) m+=PARTS[r.type].mass+(r.fuel||0);
+  if(b.chute) m+=PARTS.chute.mass;
+  return m;
+}
+// sections: engines draw fuel from tanks above them up to the next decoupler (above)
+function sectionOf(stack, i){ // returns [top,bottom] indices of the section containing i
+  let top=i, bot=i;
+  while(top>0 && stack[top-1].type!=='decoupler' && stack[top].type!=='decoupler') top--;
+  while(bot<stack.length-1 && stack[bot+1].type!=='decoupler') bot++;
+  return [top,bot];
+}
+
+function launch(){
+  mode='fly'; pal.classList.add('hidden');
+  const st = design.stack.map(p=>({type:p.type, fuel:PARTS[p.type].fuel||0, lit:false, boosters:p.boosters, fins:p.fins}));
+  const radial=[];
+  st.forEach((p,i)=>{ if(p.boosters){ radial.push({type:'booster',side:-1,fuel:3,lit:false,atIndex:i}); radial.push({type:'booster',side:1,fuel:3,lit:false,atIndex:i}); } });
+  ship = makeBody(st, radial, {chute:design.chute, isShip:true});
+  ship.x=0; ship.y=R + 0.01; ship.vx=0; ship.vy=0; ship.ang=0; ship.w=0; ship.throttle=1; ship.onPad=true;
+  ship.stages = computeStages(st); ship.stageIdx=0;
+  debris=[]; trail=[]; t=0; warp=1; flash=null; fx=[]; orbitBanner=false;
+}
+function computeStages(st){
+  // actions bottom→top: ignite lowest section; then for each decoupler (bottom→top): decouple + ignite section above; then chute
+  const acts=[];
+  const decouplers=[]; for(let i=st.length-1;i>=0;i--) if(st[i].type==='decoupler') decouplers.push(i);
+  acts.push({kind:'ignite', at: st.length-1});
+  for(const d of decouplers) acts.push({kind:'decouple', at:d});
+  acts.push({kind:'chute'});
+  return acts;
+}
+function stage(){
+  if(!ship||!ship.alive) return;
+  const a = ship.stages[ship.stageIdx]; if(!a) return;
+  ship.stageIdx++;
+  if(a.kind==='ignite'){ ignite(ship, a.at); ship.onPad=false; }
+  else if(a.kind==='decouple'){ decouple(ship, a.at); }
+  else if(a.kind==='chute'){ if(ship.chute) ship.chuteOpen=true; }
+}
+function ignite(b, i){ // light all engines + boosters in the section containing index i
+  const [top,bot]=sectionOf(b.stack,i);
+  for(let k=top;k<=bot;k++){ if(b.stack[k].type==='engine') b.stack[k].lit=true; }
+  for(const r of b.radial){ if(r.atIndex>=top && r.atIndex<=bot) r.lit=true; }
+}
+function decouple(b, d){ // index d is a decoupler in b.stack (top→bottom). Everything below d (indices > d) + the decoupler leave as debris
+  const st=b.stack;
+  const lower = st.slice(d);        // decoupler + below
+  const upper = st.slice(0,d);
+  const lowerRadial = b.radial.filter(r=>r.atIndex>=d).map(r=>({...r, atIndex:r.atIndex-d}));
+  const upperRadial = b.radial.filter(r=>r.atIndex<d);
+  // positions: keep the ship's top where it was; debris starts just below
+  const upperH = stackHeight(upper), lowerH = stackHeight(lower);
+  const ux=Math.cos(b.ang+Math.PI/2), uy=Math.sin(b.ang+Math.PI/2); // "up" of the body (ang=0 → radial up handled in step)
+  const deb = makeBody(lower, lowerRadial, {});
+  const dirx=-Math.sin(b.ang), diry=Math.cos(b.ang); // heading unit in world
+  // body position is its bottom-center; upper's new bottom is old bottom + lowerH along heading
+  deb.x=b.x; deb.y=b.y; deb.vx=b.vx-dirx*1.5; deb.vy=b.vy-diry*1.5; deb.ang=b.ang; deb.w=b.w+ (Math.random()-0.5)*0.3;
+  b.stack=upper; b.radial=upperRadial; b.h=upperH;
+  b.x+=dirx*lowerH; b.y+=diry*lowerH; b.vx+=dirx*1.0; b.vy+=diry*1.0;
+  debris.push(deb); if(debris.length>12) debris.shift();
+  ignite(b, upper.length-1);
+  puff(b.x,b.y,10);
+}
+function dropBooster(b, r){
+  const deb = makeBody([{type:'booster',fuel:0,lit:false}], [], {});
+  const dirx=-Math.sin(b.ang), diry=Math.cos(b.ang);
+  const sx=Math.cos(b.ang), sy=Math.sin(b.ang); // side unit
+  const off = offsetOfIndex(b, r.atIndex);
+  deb.x=b.x+dirx*off+sx*r.side*1.0; deb.y=b.y+diry*off+sy*r.side*1.0;
+  deb.vx=b.vx+sx*r.side*6; deb.vy=b.vy+sy*r.side*6; deb.ang=b.ang; deb.w=r.side*1.2;
+  debris.push(deb); if(debris.length>12) debris.shift();
+  b.radial=b.radial.filter(q=>q!==r);
+  puff(deb.x,deb.y,6);
+}
+function offsetOfIndex(b,i){ // distance from body bottom to the bottom of stack index i
+  let o=0; for(let k=b.stack.length-1;k>i;k--) o+=PARTS[b.stack[k].type].h; return o;
+}
+
+// ============================================================ PHYSICS
+function rhoAt(alt){ return alt>ATMO?0:Math.exp(-alt/SCALE_H); }
+function stepBody(b, dt){
+  if(!b.alive||b.landed) return;
+  const r=Math.hypot(b.x,b.y), alt=r-R;
+  const rx=b.x/r, ry=b.y/r;                      // local up
+  const m=bodyMass(b);
+  // heading: b.ang = 0 means pointing straight up (radial); positive = rotated counter-clockwise... define heading vector:
+  const hx = rx*Math.cos(b.ang) - ry*Math.sin(b.ang);
+  const hy = rx*Math.sin(b.ang) + ry*Math.cos(b.ang);
+  // thrust
+  let F=0, mdotTotal=0;
+  for(const p of b.stack){ if(p.type==='engine'&&p.lit){
+    // fuel from its section
+    const i=b.stack.indexOf(p); const [top,bot]=sectionOf(b.stack,i);
+    const tanks=b.stack.slice(top,bot+1).filter(q=>q.fuel>0&&PARTS[q.type].fuel);
+    if(tanks.length && b.throttle>0){ const th=PARTS.engine.thrust*b.throttle; F+=th; const md=th/PARTS.engine.ve*dt; // burn from the lowest tank first
+      let need=md; for(let k=tanks.length-1;k>=0&&need>0;k--){ const take=Math.min(need,tanks[k].fuel); tanks[k].fuel-=take; need-=take; }
+      p.firing=true; } else p.firing=false;
+  } else p.firing=false; }
+  for(const q of b.radial){ if(q.type==='booster'&&q.lit){ if(q.fuel>0){ F+=PARTS.booster.thrust; q.fuel-=PARTS.booster.thrust/PARTS.booster.ve*dt; q.firing=true; if(q.fuel<=0){ q.fuel=0; q.firing=false; q.spent=true; } } else { q.firing=false; q.spent=true; } } else q.firing=false; }
+  // gravity
+  const g=MU/(r*r);
+  let ax=-rx*g, ay=-ry*g;
+  ax+=hx*F/m; ay+=hy*F/m;
+  // drag
+  const v=Math.hypot(b.vx,b.vy), rho=rhoAt(alt);
+  if(rho>0 && v>0){
+    let area=1.2 + b.radial.length*0.5 + (b.chuteOpen?PARTS.chute.area:0);
+    const D=DRAG_K*rho*v*v*area;
+    ax-=b.vx/v*D/m; ay-=b.vy/v*D/m;
+    b.heat = rho*v*v;
+    // aero torque: angle of attack between heading and velocity
+    const fins=b.stack.some(p=>p.fins);
+    const vdirAng=Math.atan2(b.vy,b.vx), hAng=Math.atan2(hy,hx);
+    let aoa=hAng-vdirAng; while(aoa>Math.PI)aoa-=2*Math.PI; while(aoa<-Math.PI)aoa+=2*Math.PI;
+    if(v>5){ const k = fins? -4e-4 : 1e-4; b.w += k*rho*v*v*Math.sin(aoa)*dt * (1/Math.max(1,m/4)); }
+    if(b.chuteOpen){ b.w += -2.5*Math.sin(aoa)*dt; }
+    if(b.heat>Q_LIMIT){ explode(b,'burned up'); return; }
+  } else b.heat=0;
+  // control
+  if(b.isShip){
+    const turn = (keys['a']?1:0)-(keys['d']?1:0);
+    b.w += turn*1.6*dt;
+    if(keys['w']) b.throttle=Math.min(1,b.throttle+0.8*dt);
+    if(keys['s']) b.throttle=Math.max(0,b.throttle-0.8*dt);
+  }
+  b.w *= Math.exp(-0.9*dt);
+  b.ang += b.w*dt;
+  // integrate (semi-implicit)
+  if(!(b.onPad && F< m*g)){ b.onPad=false; b.vx+=ax*dt; b.vy+=ay*dt; b.x+=b.vx*dt; b.y+=b.vy*dt; }
+  // ground
+  const r2=Math.hypot(b.x,b.y);
+  if(r2<R){
+    const vrad=(b.vx*b.x+b.vy*b.y)/r2; const spd=Math.hypot(b.vx,b.vy);
+    if(spd>SAFE_LAND){ explode(b, 'hit the ground at '+spd.toFixed(0)+' u/s'); return; }
+    b.x*=R/r2; b.y*=R/r2; b.vx=0; b.vy=0; b.w=0; b.landed=true; if(b.isShip) flash={text:'LANDED', sub:'R revert · B build', col:'#9df09d', t:9e9};
+  }
+  // auto-drop spent boosters
+  for(const q of [...b.radial]) if(q.spent && !b.onPad) dropBooster(b,q);
+}
+function explode(b, why){
+  b.alive=false; boom(b.x,b.y, 30+bodyMass(b)*4);
+  if(b.isShip){ flash={text:'RAPID UNSCHEDULED DISASSEMBLY', sub:why+' · R to revert', col:'#ff7b5b', t:9e9}; }
+}
+// ---- orbit math
+function orbitOf(b){
+  const r=Math.hypot(b.x,b.y), v2=b.vx*b.vx+b.vy*b.vy;
+  const eps=v2/2-MU/r; if(eps>=0) return null;
+  const a=-MU/(2*eps);
+  const rv=b.x*b.vx+b.y*b.vy;
+  const ex=((v2-MU/r)*b.x - rv*b.vx)/MU, ey=((v2-MU/r)*b.y - rv*b.vy)/MU;
+  const e=Math.hypot(ex,ey);
+  return {a,e,ex,ey, ap:a*(1+e)-R, pe:a*(1-e)-R};
+}
+
+// ============================================================ FX
+function puff(x,y,n){ for(let i=0;i<n;i++) fx.push({x,y,vx:(Math.random()-.5)*6,vy:(Math.random()-.5)*6,life:1+Math.random(),col:'#cfd6e4',r:0.4+Math.random()*0.6}); }
+function boom(x,y,n){ for(let i=0;i<n;i++){ const a=Math.random()*6.283, s=5+Math.random()*40; fx.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:1.5+Math.random()*1.5,col:Math.random()<.5?'#ffb347':'#ff6a3d',r:0.5+Math.random()*1.8}); } }
+function stepFx(dt){ for(const p of fx){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.life-=dt; p.vx*=0.98; p.vy*=0.98; } fx=fx.filter(p=>p.life>0); }
+
+// ============================================================ RENDER
+const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+let W=0,H=0,DPR=1; function resize(){ DPR=Math.min(2,devicePixelRatio||1); W=innerWidth; H=innerHeight; cv.width=W*DPR; cv.height=H*DPR; } addEventListener('resize',resize); resize();
+let camScale=40, orbitBanner=false;
+const stars=[]; for(let i=0;i<260;i++) stars.push({x:Math.random(),y:Math.random(),s:Math.random()*1.6+0.3});
+
+function drawPart(ctx, type, w, h, opts={}){ // draws a part centred horizontally, bottom at y=0, extending UP to -h. (Adam: this is the art hook.)
+  const P=PARTS[type]; const col=opts.col||P.col;
+  ctx.lineWidth=Math.max(0.06, 2/camScale); ctx.strokeStyle=dark(col); ctx.fillStyle=col;
+  const x=-w/2;
+  if(type==='pod'){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x+w,0); ctx.lineTo(x+w*0.78,-h*0.7); ctx.lineTo(x+w*0.5,-h); ctx.lineTo(x+w*0.22,-h*0.7); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#35507a'; ctx.beginPath(); ctx.arc(0,-h*0.45,w*0.16,0,6.283); ctx.fill(); return; }
+  if(type==='engine'){ ctx.beginPath(); ctx.moveTo(x+w*0.2,-h); ctx.lineTo(x+w*0.8,-h); ctx.lineTo(x+w,0); ctx.lineTo(x,0); ctx.closePath(); ctx.fill(); ctx.stroke();
+    if(opts.firing){ const L=(2.2+Math.random()*0.8)*(opts.throttle??1); ctx.fillStyle='rgba(255,170,60,0.9)'; ctx.beginPath(); ctx.moveTo(x+w*0.15,0); ctx.lineTo(0,L); ctx.lineTo(x+w*0.85,0); ctx.closePath(); ctx.fill(); ctx.fillStyle='rgba(255,245,200,0.9)'; ctx.beginPath(); ctx.moveTo(x+w*0.3,0); ctx.lineTo(0,L*0.55); ctx.lineTo(x+w*0.7,0); ctx.closePath(); ctx.fill(); }
+    return; }
+  if(type==='booster'){ ctx.beginPath(); ctx.roundRect(x,-h,w,h*0.9,w*0.2); ctx.fill(); ctx.stroke(); ctx.beginPath(); ctx.moveTo(x+w*0.2,-h*0.1); ctx.lineTo(x+w*0.8,-h*0.1); ctx.lineTo(x+w*0.9,0); ctx.lineTo(x+w*0.1,0); ctx.closePath(); ctx.fillStyle='#7a8499'; ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#c94c4c'; ctx.fillRect(x,-h*0.55,w,h*0.12);
+    if(opts.firing){ const L=2.0+Math.random()*0.8; ctx.fillStyle='rgba(255,150,40,0.9)'; ctx.beginPath(); ctx.moveTo(x+w*0.1,0); ctx.lineTo(0,L); ctx.lineTo(x+w*0.9,0); ctx.closePath(); ctx.fill(); }
+    return; }
+  if(type==='decoupler'){ ctx.fillRect(x,-h,w,h); ctx.strokeRect(x,-h,w,h); return; }
+  if(type==='chute'){ if(opts.open){ const cw=w*9, ch=h*9; ctx.fillStyle=col; ctx.beginPath(); ctx.moveTo(0,-h); ctx.lineTo(-cw/2,-ch-h); ctx.quadraticCurveTo(0,-ch*1.5-h,cw/2,-ch-h); ctx.closePath(); ctx.fill(); ctx.stroke(); } else { ctx.beginPath(); ctx.roundRect(x,-h,w,h,w*0.3); ctx.fill(); ctx.stroke(); } return; }
+  if(type==='fins'){ ctx.beginPath(); ctx.moveTo(-w/2,-h); ctx.lineTo(-w/2-0.8,0); ctx.lineTo(-w/2,0); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.beginPath(); ctx.moveTo(w/2,-h); ctx.lineTo(w/2+0.8,0); ctx.lineTo(w/2,0); ctx.closePath(); ctx.fill(); ctx.stroke(); return; }
+  // tanks
+  ctx.beginPath(); ctx.roundRect(x,-h,w,h,0.12); ctx.fill(); ctx.stroke();
+  if(opts.fuelFrac!=null){ ctx.fillStyle='rgba(255,255,255,0.18)'; ctx.fillRect(x+w*0.15,-h*0.1-h*0.8*opts.fuelFrac,w*0.7,h*0.8*opts.fuelFrac); }
+}
+function drawBody(b){ // in body space: origin = bottom centre, +y up. drawPart draws y-down from 0 to -h, so flip per part.
+  let y=0;
+  for(let i=b.stack.length-1;i>=0;i--){ const p=b.stack[i], P=PARTS[p.type];
+    ctx.save(); ctx.translate(0,y); ctx.scale(1,-1);
+    drawPart(ctx,p.type,P.w,P.h,{firing:p.firing, throttle:b.throttle, fuelFrac:P.fuel?p.fuel/P.fuel:null});
+    if(p.fins){ drawPart(ctx,'fins',P.w,1.0,{}); }
+    ctx.restore();
+    for(const q of b.radial) if(q.atIndex===i){ const Q=PARTS.booster; ctx.save(); ctx.translate(q.side*(P.w/2+Q.w/2+0.05),y); ctx.scale(1,-1); drawPart(ctx,'booster',Q.w,Q.h,{firing:q.firing}); ctx.restore(); }
+    y+=P.h;
+  }
+  if(b.chute){ ctx.save(); ctx.translate(0,y); ctx.scale(1,-1); drawPart(ctx,'chute',PARTS.chute.w,PARTS.chute.h,{open:b.chuteOpen}); ctx.restore(); }
+}
+function worldToScreen(ctx, focus, scale, upAng){ // set transform: focus at (W/2, H*0.62); rotate so 'upAng' points screen-up; y up
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.translate(W/2,H*0.62);
+  ctx.scale(scale,-scale);
+  ctx.rotate(-(upAng-Math.PI/2));
+  ctx.translate(-focus.x,-focus.y);
+}
+function render(){
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  const focus = mode==='fly' && ship ? ship : {x:0,y:R};
+  const r=Math.hypot(focus.x,focus.y), alt=Math.max(0,r-R);
+  const targetScale = mode==='build' ? Math.min(40, (H*0.7)/Math.max(12, stackHeight(design.stack)+4)) : Math.min(40, H/Math.max(40, 2.6*alt+40));
+  camScale += (targetScale-camScale)*0.08;
+  // sky
+  const sky = Math.max(0,Math.min(1,1-alt/ATMO));
+  ctx.fillStyle=`rgb(${11+80*sky|0},${15+140*sky|0},${26+210*sky|0})`; ctx.fillRect(0,0,W,H);
+  ctx.globalAlpha=1-sky*0.9; for(const s of stars){ ctx.fillStyle='#fff'; ctx.fillRect(s.x*W,s.y*H,s.s,s.s); } ctx.globalAlpha=1;
+  const upAng=Math.atan2(focus.y,focus.x);
+  worldToScreen(ctx,focus,camScale,upAng);
+  // planet
+  if(R*camScale>60000){ // flat ground
+    ctx.save(); ctx.translate(focus.x,focus.y); ctx.rotate(upAng-Math.PI/2); // local frame: +y up
+    const ground=-(alt);
+    ctx.fillStyle='#3f6b3a'; ctx.fillRect(-W/camScale, ground-4000, 2*W/camScale, 4000);
+    // pad
+    ctx.fillStyle='#55606f'; ctx.fillRect(-4, ground-0.4, 8, 0.4); ctx.fillStyle=dark('#55606f'); ctx.fillRect(-4, ground-0.1, 8, 0.1);
+    // sign
+    ctx.fillStyle='#f2c94c'; ctx.fillRect(3.2, ground, 0.1, 1.6); ctx.fillRect(2.6,ground+1.5,1.3,0.7);
+    ctx.save(); ctx.scale(1,-1); ctx.fillStyle='#2a2a2a'; ctx.font=`bold ${0.45}px monospace`; ctx.textAlign='center'; ctx.fillText('PAD 78',3.25,-(ground+1.75)); ctx.restore();
+    // tower
+    ctx.fillStyle='#9aa3b2'; ctx.fillRect(-2.6, ground, 0.25, 12); for(let k=0;k<6;k++) ctx.fillRect(-2.6,ground+2*k,1.2,0.12);
+    ctx.restore();
+  } else {
+    ctx.fillStyle='#3f6b3a'; ctx.beginPath(); ctx.arc(0,0,R,0,6.283); ctx.fill();
+    ctx.strokeStyle='rgba(120,170,255,0.35)'; ctx.lineWidth=ATMO; ctx.beginPath(); ctx.arc(0,0,R+ATMO/2,0,6.283); ctx.stroke();
+  }
+  // trail
+  if(trail.length>1){ ctx.strokeStyle='rgba(255,255,255,0.35)'; ctx.lineWidth=1.5/camScale; ctx.beginPath(); ctx.moveTo(trail[0].x,trail[0].y); for(const p of trail) ctx.lineTo(p.x,p.y); ctx.stroke(); }
+  // predicted orbit
+  if(ship && ship.alive && !ship.onPad && !ship.landed){ const o=orbitOf(ship); if(o && o.ap>100){ const th0=Math.atan2(o.ey,o.ex); ctx.strokeStyle= o.pe>ATMO? 'rgba(120,255,160,0.8)':'rgba(255,220,120,0.6)'; ctx.lineWidth=1.5/camScale; ctx.setLineDash([8/camScale,8/camScale]); ctx.beginPath();
+      for(let k=0;k<=240;k++){ const nu=k/240*6.283; const rr=o.a*(1-o.e*o.e)/(1+o.e*Math.cos(nu)); if(rr<0||rr>R*40) continue; const px=rr*Math.cos(th0+nu), py=rr*Math.sin(th0+nu); if(k===0) ctx.moveTo(px,py); else ctx.lineTo(px,py); } ctx.stroke(); ctx.setLineDash([]);
+      // Ap / Pe markers
+      const mark=(rr,ang,lab,col)=>{ const px=rr*Math.cos(ang),py=rr*Math.sin(ang); ctx.fillStyle=col; ctx.beginPath(); ctx.arc(px,py,4/camScale,0,6.283); ctx.fill(); };
+      mark(o.a*(1+o.e),th0+Math.PI,'Ap','#9df09d'); if(o.a*(1-o.e)>0) mark(o.a*(1-o.e),th0,'Pe','#ffd27a');
+  } }
+  // bodies
+  const drawB=(b)=>{ ctx.save(); ctx.translate(b.x,b.y); const ra=Math.atan2(b.y,b.x); ctx.rotate(ra-Math.PI/2+b.ang); drawBody(b); ctx.restore(); };
+  for(const d of debris) if(d.alive) drawB(d);
+  if(mode==='build'){ const pb={stack:design.stack.map(p=>({...p,fuel:PARTS[p.type].fuel||0})), radial:[], chute:design.chute, chuteOpen:false, throttle:0, x:0,y:R,ang:0}; design.stack.forEach((p,i)=>{ if(p.boosters){ pb.radial.push({type:'booster',side:-1,atIndex:i}); pb.radial.push({type:'booster',side:1,atIndex:i}); } }); drawB(pb); }
+  else if(ship && ship.alive) { drawB(ship);
+    if(ship.heat>Q_LIMIT*0.45){ ctx.save(); ctx.translate(ship.x,ship.y); ctx.fillStyle=`rgba(255,120,40,${Math.min(0.6,(ship.heat/Q_LIMIT-0.45))})`; ctx.beginPath(); ctx.arc(0,0,ship.h*0.8,0,6.283); ctx.fill(); ctx.restore(); }
+    // prograde marker
+    const v=Math.hypot(ship.vx,ship.vy); if(v>3){ ctx.strokeStyle='rgba(160,230,120,0.9)'; ctx.lineWidth=2/camScale; ctx.beginPath(); ctx.moveTo(ship.x,ship.y); ctx.lineTo(ship.x+ship.vx/v*(28/camScale),ship.y+ship.vy/v*(28/camScale)); ctx.stroke(); }
+  }
+  // fx
+  for(const p of fx){ ctx.globalAlpha=Math.min(1,p.life); ctx.fillStyle=p.col; ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,6.283); ctx.fill(); } ctx.globalAlpha=1;
+  // HUD
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.textBaseline='top'; ctx.textAlign='left';
+  if(mode==='fly' && ship){
+    const v=Math.hypot(ship.vx,ship.vy), o=orbitOf(ship);
+    const rows=[ ['ALT', fmt(alt)], ['SPD', v.toFixed(0)+' u/s'], ['AP', o? fmt(o.ap):'—'], ['PE', o? fmt(o.pe):'—'], ['THR', (ship.throttle*100|0)+'%'], ['STAGE', Math.min(ship.stageIdx,ship.stages.length)+'/'+ship.stages.length], ['WARP', warp+'×'], ['T+', t.toFixed(0)+' s'] ];
+    ctx.font='14px ui-monospace, Menlo, monospace';
+    rows.forEach((rw,i)=>{ ctx.fillStyle='#8a97b3'; ctx.fillText(rw[0], 16, 16+i*20); ctx.fillStyle='#dfe6f3'; ctx.fillText(rw[1], 76, 16+i*20); });
+    // fuel bars per section of the current lowest lit section
+    let fy=16+rows.length*20+8; ctx.fillStyle='#8a97b3'; ctx.fillText('FUEL',16,fy); fy+=18;
+    const secs=[]; let i=0; while(i<ship.stack.length){ const [top,bot]=sectionOf(ship.stack,i); secs.push([top,bot]); i=bot+1; if(i<ship.stack.length && ship.stack[i].type==='decoupler'){ i++; } }
+    for(const [top,bot] of secs){ let f=0,cap=0; for(let k=top;k<=bot;k++){ const P=PARTS[ship.stack[k].type]; if(P.fuel){ f+=ship.stack[k].fuel; cap+=P.fuel; } } if(!cap) continue; ctx.fillStyle='#1a2133'; ctx.fillRect(16,fy,120,8); ctx.fillStyle='#8fb4ff'; ctx.fillRect(16,fy,120*f/cap,8); fy+=14; }
+    const bf=ship.radial.reduce((a,q)=>a+q.fuel,0), bc=ship.radial.length*3; if(bc){ ctx.fillStyle='#1a2133'; ctx.fillRect(16,fy,120,8); ctx.fillStyle='#d9d9d9'; ctx.fillRect(16,fy,120*bf/bc,8); }
+    // next stage label
+    const a=ship.stages[ship.stageIdx]; ctx.fillStyle='#f2c94c'; ctx.font='13px ui-monospace, Menlo, monospace'; ctx.textAlign='right';
+    ctx.fillText(a? ('SPACE → '+(a.kind==='ignite'?'IGNITE':a.kind==='decouple'?'DECOUPLE + IGNITE':'PARACHUTE')) : 'no stages left', W-16, 16);
+    if(o && o.pe>ATMO && ship.alive && !orbitBanner){ orbitBanner=true; flash={text:'ORBIT.', sub:'you did it. Ap '+fmt(o.ap)+' · Pe '+fmt(o.pe), col:'#9df09d', t:6}; }
+    if(flash){ ctx.textAlign='center'; ctx.fillStyle=flash.col; ctx.font='bold 30px ui-monospace, Menlo, monospace'; ctx.fillText(flash.text, W/2, H*0.2); ctx.fillStyle='#dfe6f3'; ctx.font='14px ui-monospace, Menlo, monospace'; ctx.fillText(flash.sub, W/2, H*0.2+38); }
+    hint.textContent = ship.onPad ? 'SPACE ignite · A/D steer · W/S throttle (Z full, X cut) · , . time warp · R revert · B build' : '';
+  } else {
+    ctx.font='13px ui-monospace, Menlo, monospace'; ctx.fillStyle='#8a97b3'; ctx.textAlign='right';
+    const m=design.stack.reduce((a,p)=>a+PARTS[p.type].mass+(PARTS[p.type].fuel||0)+(p.boosters?2*(PARTS.booster.mass+PARTS.booster.fuel):0)+(p.fins?0.1:0),0)+(design.chute?PARTS.chute.mass:0);
+    const T=(design.stack.filter(p=>p.type==='engine').length? PARTS.engine.thrust:0)+design.stack.filter(p=>p.boosters).length*2*PARTS.booster.thrust;
+    // only the lowest section's engines fire at launch
+    let T1=0; const st=design.stack; if(st.length){ const [top,bot]=sectionOf(st,st.length-1); for(let k=top;k<=bot;k++){ if(st[k].type==='engine') T1+=PARTS.engine.thrust; if(st[k].boosters) T1+=2*PARTS.booster.thrust; } }
+    ctx.fillText(`mass ${m.toFixed(1)} t · liftoff thrust ${T1} kN · TWR ${(T1/(m*G0)).toFixed(2)}${T1/(m*G0)<1?'  ← won\'t lift':''}`, W-16, 16);
+    hint.textContent='click a part to add it under the stack · click a part on the pad to remove it · boosters/fins go on the lowest tank';
+  }
+}
+function fmt(u){ return Math.abs(u)>=10000 ? (u/1000).toFixed(1)+' k' : u.toFixed(0)+' u'; }
+
+// click on pad to remove a part
+cv.addEventListener('click', e=>{
+  if(mode!=='build') return;
+  // map screen → local pad coords (x right, y up from pad bottom)
+  const sx=(e.clientX-W/2)/camScale, sy=-(e.clientY-H*0.62)/camScale;
+  let y=0; for(let i=design.stack.length-1;i>=0;i--){ const P=PARTS[design.stack[i].type]; if(sy>=y && sy<y+P.h && Math.abs(sx)<P.w/2+ (design.stack[i].boosters?1.2:0)){ if(Math.abs(sx)>P.w/2){ design.stack[i].boosters=false; } else removeAt(i); return; } y+=P.h; }
+});
+
+
+// ============================================================ DEBUG AUTOPILOT  (?auto=1&warp=5 — reference rocket flies itself; for headless verification)
+const Q=new URLSearchParams(location.search); const AUTO=Q.get('auto')==='1';
+if(AUTO){
+  design={stack:[{type:'pod'},{type:'tankS'},{type:'engine'},{type:'decoupler'},{type:'tankL',boosters:true,fins:true},{type:'engine'}],chute:true};
+  launch(); warp=+(Q.get('warp')||5); stage();
+}
+let autoLog=0, autoPhase='ascent'; const autoEl=document.createElement('pre'); autoEl.id='autolog'; autoEl.style.display='none'; document.body.appendChild(autoEl); const alog=(m)=>{ console.log(m); autoEl.textContent+=m+'\n'; };
+function autopilot(){
+  if(!ship||!ship.alive||ship.landed) return;
+  const r=Math.hypot(ship.x,ship.y), alt=r-R, up=[ship.x/r,ship.y/r], east=[up[1],-up[0]];
+  const vUp=ship.vx*up[0]+ship.vy*up[1], vE=ship.vx*east[0]+ship.vy*east[1];
+  const o=orbitOf(ship);
+  const secFuel=()=>{ const [top,bot]=sectionOf(ship.stack,ship.stack.length-1); let f=0; for(let k=top;k<=bot;k++) f+=ship.stack[k].fuel||0; return f; };
+  if(autoPhase==='ascent'){
+    const pitch=Math.min(1,Math.max(0,(alt-150)/2500))*(82*Math.PI/180);
+    ship.ang=-pitch; ship.w=0; ship.throttle=1;
+    if(secFuel()<=0.001 && ship.stages[ship.stageIdx] && ship.stages[ship.stageIdx].kind==='decouple') stage();
+    if(o && o.ap>4600){ ship.throttle=0; autoPhase='coast'; }
+  } else if(autoPhase==='coast'){
+    ship.ang=-Math.atan2(vE,vUp); ship.w=0; ship.throttle=0;
+    // time to apoapsis ~ when vUp small
+    if(alt>ATMO+300 && Math.abs(vUp)<4 && vUp>-4) autoPhase='circ';
+    if(vUp<-4) autoPhase='circ';
+  } else if(autoPhase==='circ'){
+    ship.ang=-Math.atan2(vE,vUp); ship.w=0; ship.throttle=1;
+    if(secFuel()<=0.001 && ship.stages[ship.stageIdx] && ship.stages[ship.stageIdx].kind==='decouple') stage();
+    if(o && o.pe>ATMO+200){ ship.throttle=0; autoPhase='done'; alog('AUTO ORBIT t='+t.toFixed(0)+' ap='+o.ap.toFixed(0)+' pe='+o.pe.toFixed(0)+' fuelLeft='+secFuel().toFixed(2)); }
+  }
+  if(t-autoLog>=5){ autoLog=t; alog(`AUTO t=${t.toFixed(0)} ph=${autoPhase} alt=${alt.toFixed(0)} v=${Math.hypot(ship.vx,ship.vy).toFixed(0)} ap=${o?o.ap.toFixed(0):'-'} pe=${o?o.pe.toFixed(0):'-'} m=${bodyMass(ship).toFixed(1)} st=${ship.stageIdx} fuel=${secFuel().toFixed(1)} heat=${ship.heat.toFixed(0)}`); }
+}
+
+// ============================================================ LOOP
+let last=performance.now();
+function frame(now){
+  const dtReal=Math.min(0.05,(now-last)/1000); last=now;
+  if(mode==='fly' && ship){
+    const steps = warp*Math.ceil(dtReal/0.01); const h = dtReal*warp/steps;
+    for(let i=0;i<steps;i++){ if(AUTO) autopilot(); stepBody(ship,h); for(const d of debris) stepBody(d,h); t+=h; }
+    if(ship.alive && !ship.onPad && !ship.landed){ if(!trail.length || Math.hypot(trail[trail.length-1].x-ship.x, trail[trail.length-1].y-ship.y) > Math.max(2, 4/camScale)) trail.push({x:ship.x,y:ship.y}); if(trail.length>1500) trail.shift(); }
+    debris=debris.filter(d=>d.alive && !d.landed);
+    if(flash && flash.t<1e8){ flash.t-=dtReal; if(flash.t<=0) flash=null; }
+  }
+  stepFx(dtReal);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
